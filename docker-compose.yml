@@ -2,7 +2,7 @@ name: outline-oidc
 
 services:
   outline:
-    image: docker.getoutline.com/outlinewiki/outline:1.12.0
+    image: docker.getoutline.com/outlinewiki/outline:1.13.0
     env_file: .env
     volumes:
       - storage-data:/var/lib/outline/data

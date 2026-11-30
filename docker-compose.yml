@@ -50,6 +50,23 @@ services:
     restart: unless-stopped
     mem_limit: 128m
 
+  # Opt-in MCP server for LLM agents (https://github.com/torridfish/better-outline-mcp).
+  # Enable with COMPOSE_PROFILES=mcp in .env, plus the /mcp rule in .cloudflared/config.yml (see README).
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: https://github.com/torridfish/better-outline-mcp.git#v0.1.0
+    environment:
+      OUTLINE_PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
+      OUTLINE_INTERNAL_URL: http://outline:3000
+      MCP_PATH: /mcp
+      PORT: "8787"
+    depends_on:
+      outline:
+        condition: service_started
+    restart: unless-stopped
+    mem_limit: 256m
+
   redis:
     image: redis:7.4.12
     restart: unless-stopped

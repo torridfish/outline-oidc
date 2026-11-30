@@ -78,6 +78,18 @@ docker compose up -d
 
 Open `https://docs.example.com`. **The first person to sign in becomes the admin**, so sign in yourself first.
 
+## Optional: an MCP server for LLM agents
+
+[better-outline-mcp](https://github.com/torridfish/better-outline-mcp) can serve `/mcp` with tools that are designed for LLM agents, in place of Outline's built-in MCP server. It is opt-in:
+
+1. Set `COMPOSE_PROFILES=mcp` in `.env`.
+2. Uncomment the `/mcp` rule in `.cloudflared/config.yml`.
+3. Run `docker compose up -d`.
+
+The Compose file pins the tag it builds from; update it the same way as the pinned images.
+
+Outline stays the OAuth authorization server: an MCP client signs in as usual, and better-outline-mcp checks every token with Outline (`auth.info`) and calls the Outline API with the same token, so each user keeps their own permissions. The server stores no credentials.
+
 ## Configuration
 
 Everything is in `.env` (see `.env.example`). The ones you may want to change:
@@ -93,7 +105,7 @@ Everything is in `.env` (see `.env.example`). The ones you may want to change:
 ## Operations
 
 ```bash
-docker compose logs -f outline | oidc-proxy | cloudflared    # pick one service
+docker compose logs -f outline | oidc-proxy | cloudflared | mcp    # pick one service
 docker compose pull && docker compose up -d --force-recreate  # update (the Outline version is pinned in docker-compose.yml)
 ```
 
@@ -132,6 +144,7 @@ Docker names volumes after the Compose project. To reuse the volumes of an older
 ## Security notes
 
 - `cloudflared` is the only way in; no container publishes a port. Keep it that way, because the proxy's `/token` and `/userinfo` endpoints are meant to be reachable only from the Outline container. The tunnel config exposes `/oidc-proxy/*` only.
+- When the optional MCP server is enabled, the tunnel also routes the two `/mcp` paths to it. It accepts exactly the tokens that Outline accepts: it checks each one with Outline (`auth.info`) and stores no credentials itself.
 - The proxy checks the allowlist at every sign-in and every token refresh. Removing an email blocks new sign-ins at once, but does not end a session that is already open in Outline; to cut access immediately, also suspend the user in Outline (Settings > Members).
 - `OIDC_PROXY_SIGNING_KEY` keeps sessions valid across restarts. Without it the proxy generates a temporary key and everyone is signed out on every restart. `setup.sh` generates one for you.
 - The proxy keeps pending logins in memory, so restarting it during someone's sign-in makes that attempt fail once.

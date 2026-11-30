@@ -7,6 +7,11 @@ ingress:
   - hostname: <DOMAIN>
     path: ^/oidc-proxy
     service: http://oidc-proxy:9000
+  # Opt-in MCP server (better-outline-mcp, enabled with COMPOSE_PROFILES=mcp in .env):
+  # uncomment to serve /mcp with it instead of Outline's built-in MCP server.
+  #- hostname: <DOMAIN>
+  #  path: ^/(mcp|\.well-known/oauth-protected-resource/mcp)$
+  #  service: http://mcp:8787
   - hostname: <DOMAIN>
     service: http://outline:3000
   - service: http_status:404

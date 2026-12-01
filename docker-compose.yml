@@ -55,7 +55,7 @@ services:
   mcp:
     profiles: ["mcp"]
     build:
-      context: https://github.com/torridfish/better-outline-mcp.git#v0.1.0
+      context: https://github.com/torridfish/better-outline-mcp.git#v0.2.0
     environment:
       OUTLINE_PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
       OUTLINE_INTERNAL_URL: http://outline:3000
@@ -65,7 +65,8 @@ services:
       outline:
         condition: service_started
     restart: unless-stopped
-    mem_limit: 256m
+    # A file is in memory while the server sends it to Outline.
+    mem_limit: 512m
 
   redis:
     image: redis:7.4.12

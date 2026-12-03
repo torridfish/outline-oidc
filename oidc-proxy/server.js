@@ -131,6 +131,9 @@ async function signIdToken(userinfo) {
   return new SignJWT({
     sub: userinfo.sub,
     email: userinfo.email,
+    // The proxy only lets verified emails through (Google email_verified, GitHub primary verified email).
+    // Outline requires this claim to match a sign-in to an invited user.
+    email_verified: true,
     name: userinfo.name,
     picture: userinfo.picture,
     nonce: userinfo.nonce,
@@ -566,6 +569,7 @@ app.get("/userinfo", async (req, res) => {
   res.json({
     sub: payload.sub,
     email: payload.email,
+    email_verified: true,
     name: payload.name,
     picture: payload.picture,
   });

@@ -18,13 +18,23 @@ services:
     restart: unless-stopped
     mem_limit: 1536m
 
-  # Only gets the variables it needs, so it never sees the database password or Outline's secrets.
+  # No Outline secrets or database owner credentials. The optional reader can only check membership.
   oidc-proxy:
     build: ./oidc-proxy
+    init: true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/health"]
+      interval: 30s
+      start_period: 10s
+      start_interval: 2s
+      timeout: 6s
+      retries: 3
     environment:
       ISSUER: http://oidc-proxy:9000
       EXTERNAL_BASE: https://${DOMAIN:?set DOMAIN in .env}/oidc-proxy
       OUTLINE_CALLBACK: https://${DOMAIN}/auth/oidc.callback
+      OIDC_ACCESS_MODE: ${OIDC_ACCESS_MODE-file}
+      OIDC_LOOKUP_PASSWORD: ${OIDC_LOOKUP_PASSWORD:-}
       ALLOWED_EMAILS_PATH: /data/allowed-emails.txt
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID in .env}
       OIDC_PROXY_SIGNING_KEY: ${OIDC_PROXY_SIGNING_KEY:-}

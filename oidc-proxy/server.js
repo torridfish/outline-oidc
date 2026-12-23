@@ -1,6 +1,6 @@
 const express = require("express");
 const crypto = require("crypto");
-const fs = require("fs");
+const { createAccessCheck } = require("./access");
 const { SignJWT, jwtVerify, exportJWK, generateKeyPair, importPKCS8 } = require("jose");
 
 const ACCESS_TOKEN_TTL = "1h";
@@ -23,7 +23,7 @@ app.use((_req, res, next) => {
   next();
 });
 app.use((req, res, next) => {
-  if (LOG_LEVEL === "debug") console.log(`[REQ] ${req.method} ${req.url}`);
+  if (LOG_LEVEL === "debug") console.log(`[REQ] ${req.method} ${req.path}`);
   next();
 });
 app.use(express.urlencoded({ extended: true }));
@@ -39,7 +39,7 @@ const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
 const GITHUB_OAUTH_CLIENT_ID = process.env.GITHUB_OAUTH_CLIENT_ID;
 const GITHUB_OAUTH_CLIENT_SECRET = process.env.GITHUB_OAUTH_CLIENT_SECRET;
 const OUTLINE_CALLBACK = process.env.OUTLINE_CALLBACK;
-const ALLOWED_EMAILS_PATH = process.env.ALLOWED_EMAILS_PATH || "/data/allowed-emails.txt";
+const checkAccess = createAccessCheck(process.env);
 const SITE_NAME = process.env.SITE_NAME || "Outline";
 
 const escapeHtml = (str) =>
@@ -101,6 +101,7 @@ async function signAccessToken(userinfo) {
     email: userinfo.email,
     name: userinfo.name,
     picture: userinfo.picture,
+    memberId: userinfo.memberId,
     typ: "access",
   })
     .setProtectedHeader({ alg: "RS256", kid: "main" })
@@ -117,6 +118,7 @@ async function signRefreshToken(userinfo) {
     email: userinfo.email,
     name: userinfo.name,
     picture: userinfo.picture,
+    memberId: userinfo.memberId,
     typ: "refresh",
   })
     .setProtectedHeader({ alg: "RS256", kid: "main" })
@@ -131,6 +133,9 @@ async function signIdToken(userinfo) {
   return new SignJWT({
     sub: userinfo.sub,
     email: userinfo.email,
+    // The proxy only lets verified emails through (Google email_verified, GitHub primary verified email).
+    // Outline requires this claim to match a sign-in to an invited user.
+    email_verified: true,
     name: userinfo.name,
     picture: userinfo.picture,
     nonce: userinfo.nonce,
@@ -143,19 +148,46 @@ async function signIdToken(userinfo) {
     .sign(signingKey);
 }
 
-function loadAllowedEmails() {
+// Check the live record at each trust boundary. No cached approvals or file
+// fallback if Outline is unavailable. Only verified provider data or signed
+// tokens reach this function.
+async function authorize(res, identity, stage) {
+  let membership;
   try {
-    const content = fs.readFileSync(ALLOWED_EMAILS_PATH, "utf-8");
-    return new Set(
-      content
-        .split("\n")
-        .map((line) => line.trim().toLowerCase())
-        .filter((line) => line && !line.startsWith("#"))
-    );
-  } catch {
-    console.error("WARNING: Could not read allowed-emails.txt, denying all");
-    return new Set();
+    membership = await checkAccess(identity);
+  } catch (err) {
+    console.error("Access check unavailable:", err.code || err.name);
+    res.status(503).json({ error: "temporarily_unavailable" });
+    return false;
   }
+  if (!membership) {
+    console.log(`DENIED (${stage}): ${identity.email}`);
+    if (stage === "userinfo") {
+      res.status(401).json({ error: "invalid_token" });
+    } else if (stage === "token") {
+      res.status(400).json({ error: "invalid_grant" });
+    } else {
+      sendText(res, 403, "Access denied. Ask your workspace administrator for an invitation to this email address.");
+    }
+    return false;
+  }
+  identity.memberId = membership.memberId;
+  return true;
+}
+
+async function finishSignIn(res, provider, flow, identity) {
+  if (typeof identity.sub !== "string" || !identity.sub || typeof identity.email !== "string" || !identity.email.trim()) {
+    return sendText(res, 400, "Missing provider identity");
+  }
+  identity.email = identity.email.trim().toLowerCase();
+  if (!(await authorize(res, identity, provider))) return;
+  const code = crypto.randomBytes(32).toString("hex");
+  if (!storeTemporarily(codes, code, { ...identity, nonce: flow.nonce }, 5 * 60 * 1000)) {
+    return sendText(res, 503, "Too many pending sign-ins. Please try again later.");
+  }
+  console.log(`ALLOWED (${provider}): ${identity.email}`);
+  const params = new URLSearchParams({ code, state: flow.outlineState });
+  res.redirect(`${OUTLINE_CALLBACK}?${params}`);
 }
 
 function renderChoicePage(sessionKey) {
@@ -240,6 +272,16 @@ function renderChoicePage(sessionKey) {
 </html>`;
 }
 
+// Internal readiness also checks the live membership source without a real email.
+app.get("/health", async (_req, res) => {
+  try {
+    await checkAccess({ email: "health@invalid.invalid", sub: "health" });
+    res.sendStatus(200);
+  } catch {
+    res.sendStatus(503);
+  }
+});
+
 // --- JWKS (internal) ---
 app.get("/jwks", (_req, res) => {
   res.json({ keys: [{ ...jwk, kid: "main", use: "sig", alg: "RS256" }] });
@@ -259,7 +301,6 @@ app.get("/oidc-proxy/authorize", (req, res) => {
     console.warn("Too many pending logins; rejecting a new one");
     return sendText(res, 503, "Too many sign-in attempts in progress. Please try again in a few minutes.");
   }
-  debug(`[Authorize] Session created. key=${sessionKey}, sessions.size=${sessions.size}`);
 
   res.send(renderChoicePage(sessionKey));
 });
@@ -268,10 +309,8 @@ app.get("/oidc-proxy/authorize", (req, res) => {
 app.get("/oidc-proxy/start/google", (req, res) => {
   const session = typeof req.query.key === "string" ? sessions.get(req.query.key) : undefined;
   if (!session) {
-    debug(`[Google] Session not found. key=${req.query.key}, sessions.size=${sessions.size}, keys=[${[...sessions.keys()].join(",")}]`);
     return sendText(res, 400, "Invalid or expired session. Please go back and try again.");
   }
-  debug(`[Google] Session found. key=${req.query.key}`);
   sessions.delete(req.query.key);
 
   const proxyState = crypto.randomBytes(16).toString("hex");
@@ -296,10 +335,8 @@ app.get("/oidc-proxy/start/google", (req, res) => {
 app.get("/oidc-proxy/start/github", (req, res) => {
   const session = typeof req.query.key === "string" ? sessions.get(req.query.key) : undefined;
   if (!session) {
-    debug(`[GitHub] Session not found. key=${req.query.key}, sessions.size=${sessions.size}, keys=[${[...sessions.keys()].join(",")}]`);
     return sendText(res, 400, "Invalid or expired session. Please go back and try again.");
   }
-  debug(`[GitHub] Session found. key=${req.query.key}`);
   sessions.delete(req.query.key);
 
   const proxyState = crypto.randomBytes(16).toString("hex");
@@ -345,43 +382,24 @@ app.get("/oidc-proxy/callback", async (req, res) => {
     });
 
     const tokens = await tokenRes.json();
-    if (tokens.error) {
-      return sendText(res, 400, `Google token error: ${tokens.error_description || tokens.error}`);
+    if (!tokenRes.ok || tokens.error || !tokens.access_token) {
+      return sendText(res, 400, "Google token exchange failed.");
     }
 
     const userinfoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
       headers: { Authorization: `Bearer ${tokens.access_token}` },
     });
     const userinfo = await userinfoRes.json();
-    if (userinfo.email_verified !== true) {
+    if (!userinfoRes.ok || userinfo.email_verified !== true) {
       console.log(`DENIED (Google): ${userinfo.email} is not verified`);
       return sendText(res, 403, "Access denied: your Google email address is not verified.");
     }
-    const email = String(userinfo.email || "").toLowerCase();
-
-    const allowed = loadAllowedEmails();
-    if (!allowed.has(email)) {
-      console.log(`DENIED (Google): ${email} not in allowlist`);
-      return sendText(res, 403, `Access denied: ${email} is not in the allowed list. Please contact admin.`);
-    }
-
-    console.log(`ALLOWED (Google): ${email}`);
-
-    const ourCode = crypto.randomBytes(32).toString("hex");
-    codes.set(ourCode, {
+    await finishSignIn(res, "Google", flow, {
       email: userinfo.email,
       name: userinfo.name,
       picture: userinfo.picture,
       sub: userinfo.sub,
-      nonce: flow.nonce,
     });
-    setTimeout(() => codes.delete(ourCode), 5 * 60 * 1000);
-
-    const params = new URLSearchParams({
-      code: ourCode,
-      state: flow.outlineState,
-    });
-    res.redirect(`${OUTLINE_CALLBACK}?${params}`);
   } catch (err) {
     console.error("Google callback error:", err);
     sendText(res, 500, "Authentication failed");
@@ -417,8 +435,8 @@ app.get("/oidc-proxy/github/callback", async (req, res) => {
     });
 
     const tokens = await tokenRes.json();
-    if (tokens.error) {
-      return sendText(res, 400, `GitHub token error: ${tokens.error_description || tokens.error}`);
+    if (!tokenRes.ok || tokens.error || !tokens.access_token) {
+      return sendText(res, 400, "GitHub token exchange failed.");
     }
 
     const [userinfoRes, emailsRes] = await Promise.all([
@@ -440,37 +458,20 @@ app.get("/oidc-proxy/github/callback", async (req, res) => {
     const emails = await emailsRes.json();
 
     // Only the primary verified email counts; the public profile email is not proof of ownership.
-    const primaryEmail = Array.isArray(emails) && emails.find((e) => e.primary && e.verified)?.email;
+    const primaryEmail = emailsRes.ok && Array.isArray(emails) &&
+      emails.find((e) => e.primary === true && e.verified === true)?.email;
 
     if (!primaryEmail) {
       return sendText(res, 400, "Could not retrieve a primary verified email from GitHub. Please verify your primary GitHub email.");
     }
 
-    const email = primaryEmail.toLowerCase();
-
-    const allowed = loadAllowedEmails();
-    if (!allowed.has(email)) {
-      console.log(`DENIED (GitHub): ${email} not in allowlist`);
-      return sendText(res, 403, `Access denied: ${email} is not in the allowed list. Please contact admin.`);
-    }
-
-    console.log(`ALLOWED (GitHub): ${email}`);
-
-    const ourCode = crypto.randomBytes(32).toString("hex");
-    codes.set(ourCode, {
+    if (!userinfoRes.ok || !userinfo.id) return sendText(res, 400, "Missing GitHub identity");
+    await finishSignIn(res, "GitHub", flow, {
       email: primaryEmail,
       name: userinfo.name || userinfo.login,
       picture: userinfo.avatar_url,
       sub: `github:${userinfo.id}`,
-      nonce: flow.nonce,
     });
-    setTimeout(() => codes.delete(ourCode), 5 * 60 * 1000);
-
-    const params = new URLSearchParams({
-      code: ourCode,
-      state: flow.outlineState,
-    });
-    res.redirect(`${OUTLINE_CALLBACK}?${params}`);
   } catch (err) {
     console.error("GitHub callback error:", err);
     sendText(res, 500, "Authentication failed");
@@ -500,22 +501,10 @@ app.post("/token", async (req, res) => {
       return res.status(400).json({ error: "invalid_grant", error_description: "not a refresh token" });
     }
 
-    // Re-check allowlist so revoked users can't keep refreshing
-    const allowed = loadAllowedEmails();
-    if (!allowed.has(String(payload.email || "").toLowerCase())) {
-      console.log(`REFRESH DENIED: ${payload.email} not in allowlist`);
-      return res.status(400).json({ error: "invalid_grant", error_description: "access revoked" });
-    }
-
-    const userinfo = {
-      sub: payload.sub,
-      email: payload.email,
-      name: payload.name,
-      picture: payload.picture,
-    };
-    const newAccess = await signAccessToken(userinfo);
-    const newRefresh = await signRefreshToken(userinfo);
-    debug(`[Token refresh] issued new tokens for ${userinfo.email}`);
+    if (!(await authorize(res, payload, "token"))) return;
+    const newAccess = await signAccessToken(payload);
+    const newRefresh = await signRefreshToken(payload);
+    debug(`[Token refresh] issued new tokens for ${payload.email}`);
     return res.json({
       access_token: newAccess,
       token_type: "Bearer",
@@ -530,6 +519,7 @@ app.post("/token", async (req, res) => {
     return res.status(400).json({ error: "invalid_grant" });
   }
   codes.delete(code);
+  if (!(await authorize(res, userinfo, "token"))) return;
 
   const idToken = await signIdToken(userinfo);
   const accessToken = await signAccessToken(userinfo);
@@ -563,9 +553,11 @@ app.get("/userinfo", async (req, res) => {
   if (payload.typ !== "access") {
     return res.status(401).json({ error: "invalid_token" });
   }
+  if (!(await authorize(res, payload, "userinfo"))) return;
   res.json({
     sub: payload.sub,
     email: payload.email,
+    email_verified: true,
     name: payload.name,
     picture: payload.picture,
   });
@@ -606,7 +598,7 @@ async function loadOrGenerateKeyPair() {
   app.listen(PORT, () => {
     console.log(`OIDC proxy listening on port ${PORT}`);
     console.log(`Issuer: ${INTERNAL_ISSUER}`);
-    console.log(`Allowed emails: ${ALLOWED_EMAILS_PATH}`);
+    console.log(`Access mode: ${process.env.OIDC_ACCESS_MODE ?? "file"}`);
     console.log(`Providers: ${[GOOGLE_CLIENT_ID && "Google", GITHUB_OAUTH_CLIENT_ID && "GitHub"].filter(Boolean).join(", ")}`);
   });
 })();

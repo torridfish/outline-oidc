@@ -37,4 +37,4 @@ umask 022
 [ -e allowlist/allowed-emails.txt ] || cp allowlist/allowed-emails.example.txt allowlist/allowed-emails.txt
 mkdir -p .cloudflared && chmod 777 .cloudflared
 
-echo "Wrote .env for $DOMAIN. Next: add a login provider to .env, edit allowlist/allowed-emails.txt, set up the tunnel (see README)."
+echo "Wrote .env for $DOMAIN. Next: add a login provider to .env, add only the owner to allowlist/allowed-emails.txt and set up the tunnel. After first sign-in run ./enable-invites.sh (see README)."

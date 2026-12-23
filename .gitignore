@@ -1,4 +1,5 @@
 .env
+.env.invites.*
 .cloudflared/
 backup/
 allowlist/allowed-emails.txt
